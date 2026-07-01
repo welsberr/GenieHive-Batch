@@ -23,6 +23,7 @@ def run_one(
     roles: set[str],
     work_root: str | Path,
     lease_seconds: int = 600,
+    heartbeat_seconds: int = 60,
     reset_stale_seconds: int | None = None,
 ) -> str:
     plugins = builtin_plugins()
@@ -47,7 +48,23 @@ def run_one(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        result = run_in_environment(plugin, payload, work_dir=work_dir, environment=environment)
+        def heartbeat() -> None:
+            with db.connect(db_path) as conn:
+                db.heartbeat(
+                    conn,
+                    job_id=job["job_id"],
+                    worker_id=worker_id,
+                    lease_seconds=lease_seconds,
+                )
+
+        result = run_in_environment(
+            plugin,
+            payload,
+            work_dir=work_dir,
+            environment=environment,
+            heartbeat=heartbeat,
+            heartbeat_seconds=heartbeat_seconds,
+        )
         with db.connect(db_path) as conn:
             for artifact in result.artifacts:
                 size = artifact.stat().st_size if artifact.exists() else None

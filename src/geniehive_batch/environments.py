@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 from sqlite3 import Row
+from typing import Callable
 
 from geniehive_batch.plugins.base import ExecutionResult, JobPlugin
+
+
+HeartbeatCallback = Callable[[], None]
 
 
 def image_ref(environment: Row) -> str:
@@ -30,27 +35,66 @@ def dry_run_result(command: list[str], payload: dict, work_dir: Path) -> Executi
     )
 
 
-def validate_output_artifacts(plugin: JobPlugin, payload: dict) -> list[Path]:
-    artifacts = [path for path in plugin.output_paths(payload) if path.exists()]
+def validate_output_artifacts(plugin: JobPlugin, payload: dict, work_dir: Path) -> list[Path]:
+    artifacts = []
+    for path in plugin.output_paths(payload):
+        artifact = path if path.is_absolute() else work_dir / path
+        if artifact.exists():
+            artifacts.append(artifact)
     for artifact in artifacts:
         if artifact.suffix == ".json":
             json.loads(artifact.read_text(encoding="utf-8"))
     return artifacts
 
 
-def run_host(plugin: JobPlugin, payload: dict, *, work_dir: Path) -> ExecutionResult:
-    plugin.validate_payload(payload)
-    if not bool(payload.get("execute")):
-        return dry_run_result(plugin.command(payload), payload, work_dir)
-    completed = subprocess.run(
-        plugin.command(payload),
+def run_command(
+    command: list[str],
+    *,
+    work_dir: Path,
+    heartbeat: HeartbeatCallback | None = None,
+    heartbeat_seconds: float = 60,
+) -> subprocess.CompletedProcess[str]:
+    process = subprocess.Popen(
+        command,
         cwd=work_dir,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        check=False,
     )
-    artifacts = validate_output_artifacts(plugin, payload) if completed.returncode == 0 else []
+    interval = max(0.05, heartbeat_seconds)
+    next_heartbeat = time.monotonic() + interval
+    while process.poll() is None:
+        if heartbeat is not None and time.monotonic() >= next_heartbeat:
+            heartbeat()
+            next_heartbeat = time.monotonic() + interval
+        time.sleep(min(1.0, interval / 4))
+    stdout, stderr = process.communicate()
+    return subprocess.CompletedProcess(
+        args=command,
+        returncode=process.returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+def run_host(
+    plugin: JobPlugin,
+    payload: dict,
+    *,
+    work_dir: Path,
+    heartbeat: HeartbeatCallback | None = None,
+    heartbeat_seconds: int = 60,
+) -> ExecutionResult:
+    plugin.validate_payload(payload)
+    if not bool(payload.get("execute")):
+        return dry_run_result(plugin.command(payload), payload, work_dir)
+    completed = run_command(
+        plugin.command(payload),
+        work_dir=work_dir,
+        heartbeat=heartbeat,
+        heartbeat_seconds=heartbeat_seconds,
+    )
+    artifacts = validate_output_artifacts(plugin, payload, work_dir) if completed.returncode == 0 else []
     return ExecutionResult(
         exit_code=completed.returncode,
         stdout=completed.stdout,
@@ -91,20 +135,26 @@ def docker_command(environment: Row, plugin: JobPlugin, payload: dict, work_dir:
     ]
 
 
-def run_oci(plugin: JobPlugin, payload: dict, *, work_dir: Path, environment: Row) -> ExecutionResult:
+def run_oci(
+    plugin: JobPlugin,
+    payload: dict,
+    *,
+    work_dir: Path,
+    environment: Row,
+    heartbeat: HeartbeatCallback | None = None,
+    heartbeat_seconds: int = 60,
+) -> ExecutionResult:
     plugin.validate_payload(payload)
     command = docker_command(environment, plugin, payload, work_dir)
     if not bool(payload.get("execute")):
         return dry_run_result(command, payload, work_dir)
-    completed = subprocess.run(
+    completed = run_command(
         command,
-        cwd=work_dir,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
+        work_dir=work_dir,
+        heartbeat=heartbeat,
+        heartbeat_seconds=heartbeat_seconds,
     )
-    artifacts = validate_output_artifacts(plugin, payload) if completed.returncode == 0 else []
+    artifacts = validate_output_artifacts(plugin, payload, work_dir) if completed.returncode == 0 else []
     return ExecutionResult(
         exit_code=completed.returncode,
         stdout=completed.stdout,
@@ -119,9 +169,24 @@ def run_in_environment(
     *,
     work_dir: Path,
     environment: Row | None,
+    heartbeat: HeartbeatCallback | None = None,
+    heartbeat_seconds: int = 60,
 ) -> ExecutionResult:
     if environment is None or environment["environment_type"] == "host":
-        return run_host(plugin, payload, work_dir=work_dir)
+        return run_host(
+            plugin,
+            payload,
+            work_dir=work_dir,
+            heartbeat=heartbeat,
+            heartbeat_seconds=heartbeat_seconds,
+        )
     if environment["environment_type"] == "oci":
-        return run_oci(plugin, payload, work_dir=work_dir, environment=environment)
+        return run_oci(
+            plugin,
+            payload,
+            work_dir=work_dir,
+            environment=environment,
+            heartbeat=heartbeat,
+            heartbeat_seconds=heartbeat_seconds,
+        )
     raise ValueError(f"unsupported environment type: {environment['environment_type']}")

@@ -1,10 +1,28 @@
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 from geniehive_batch import db
 from geniehive_batch.cli import main
+from geniehive_batch.environments import run_host
 from geniehive_batch.worker import run_one
+
+
+class SleepPlugin:
+    def validate_payload(self, payload):
+        return None
+
+    def command(self, payload):
+        return [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(0.25)",
+        ]
+
+    def output_paths(self, payload):
+        return []
 
 
 def test_register_host_environment(tmp_path):
@@ -93,3 +111,21 @@ def test_oci_environment_dry_run_records_container_command(tmp_path):
     assert "registry.example/geniehive/renunney-runner@sha256:abc123" in command
     assert "/usr/local/bin/track2_sweep_result" in command
 
+
+def test_host_execution_calls_heartbeat_while_process_runs(tmp_path):
+    calls = 0
+
+    def heartbeat():
+        nonlocal calls
+        calls += 1
+
+    result = run_host(
+        SleepPlugin(),
+        {"execute": True},
+        work_dir=Path(tmp_path),
+        heartbeat=heartbeat,
+        heartbeat_seconds=0.05,
+    )
+
+    assert result.exit_code == 0
+    assert calls >= 1

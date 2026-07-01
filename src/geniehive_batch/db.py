@@ -24,6 +24,7 @@ def connect(db_path: str | Path) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("pragma foreign_keys = on")
+    conn.execute("pragma busy_timeout = 30000")
     try:
         yield conn
         conn.commit()
@@ -35,6 +36,8 @@ def connect(db_path: str | Path) -> Iterator[sqlite3.Connection]:
 
 
 def initialize(conn: sqlite3.Connection) -> None:
+    conn.execute("pragma journal_mode = wal")
+    conn.execute("pragma synchronous = normal")
     conn.executescript(
         """
         create table if not exists jobs (

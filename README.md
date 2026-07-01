@@ -48,7 +48,7 @@ Workload plugins should provide:
 ## Development
 
 ```bash
-cd /home/netuser/dev/GenieHive-Batch
+cd /path/to/GenieHive-Batch
 python -m venv .venv
 . .venv/bin/activate
 pip install -e '.[dev]'

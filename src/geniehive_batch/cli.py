@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 from pathlib import Path
 
 from geniehive_batch import db
 from geniehive_batch.plugins.renunney import RenunneyTrack2Plugin
+from geniehive_batch.remote_worker import run_remote_once, run_remote_workers, token_from_env
+from geniehive_batch.renunney_import import (
+    DEFAULT_SOURCE_CLAIM_OWNER,
+    DEFAULT_SOURCE_CLAIM_STATUS,
+    import_pending_track2,
+    merge_track2_results,
+    release_failed_track2_claims,
+)
+from geniehive_batch.server import serve
 from geniehive_batch.worker import run_one
 
 
@@ -137,11 +147,102 @@ def cmd_worker(args: argparse.Namespace) -> int:
             roles=roles,
             work_root=args.work_root,
             lease_seconds=args.lease_seconds,
+            heartbeat_seconds=args.heartbeat_seconds,
             reset_stale_seconds=args.reset_stale_seconds,
         )
         print(status)
         if args.once or status == "idle":
             return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    token = args.token or (os.environ.get(args.token_env) if args.token_env else None)
+    serve(
+        db_path=args.db,
+        bind=args.bind,
+        port=args.port,
+        artifact_root=args.artifact_root,
+        token=token,
+        quiet=args.quiet,
+    )
+    return 0
+
+
+def cmd_remote_worker(args: argparse.Namespace) -> int:
+    worker_id = args.worker_id or f"{socket.gethostname()}:{','.join(args.role)}"
+    token = args.token or token_from_env(args.token_env)
+    if args.once:
+        status = run_remote_once(
+            base_url=args.coordinator_url,
+            worker_id=worker_id,
+            roles=set(args.role),
+            work_root=args.work_root,
+            token=token,
+            lease_seconds=args.lease_seconds,
+            heartbeat_seconds=args.heartbeat_seconds,
+            reset_stale_seconds=args.reset_stale_seconds,
+        )
+        print(status)
+        return 0
+    run_remote_workers(
+        base_url=args.coordinator_url,
+        worker_id_prefix=worker_id,
+        roles=set(args.role),
+        work_root=args.work_root,
+        token=token,
+        lease_seconds=args.lease_seconds,
+        heartbeat_seconds=args.heartbeat_seconds,
+        reset_stale_seconds=args.reset_stale_seconds,
+        sleep_seconds=args.sleep_seconds,
+        concurrency=args.concurrency,
+    )
+    return 0
+
+
+def cmd_import_renunney_track2(args: argparse.Namespace) -> int:
+    imported = import_pending_track2(
+        source_db=args.source_db,
+        target_db=args.db,
+        track2_binary=args.track2_binary,
+        limit=args.limit,
+        execute=args.execute,
+        job_prefix=args.job_prefix,
+        claim_source=args.claim_source,
+        source_claim_status=args.source_claim_status,
+        source_claim_owner=args.source_claim_owner,
+    )
+    print(f"imported {imported}")
+    return 0
+
+
+def cmd_merge_renunney_track2(args: argparse.Namespace) -> int:
+    counts = merge_track2_results(
+        batch_db=args.db,
+        target_db=args.target_db,
+        apply=args.apply,
+    )
+    mode = "applied" if args.apply else "dry-run"
+    print(
+        f"{mode}: candidates={counts['candidates']} "
+        f"applied={counts['applied']} skipped={counts['skipped']}"
+    )
+    return 0
+
+
+def cmd_release_renunney_track2_failures(args: argparse.Namespace) -> int:
+    counts = release_failed_track2_claims(
+        batch_db=args.db,
+        target_db=args.target_db,
+        apply=args.apply,
+        source_claim_status=args.source_claim_status,
+        source_claim_owner=args.source_claim_owner,
+    )
+    mode = "released" if args.apply else "dry-run"
+    print(
+        f"{mode}: candidates={counts['candidates']} "
+        f"released={counts['released']} skipped={counts['skipped']}"
+    )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -205,9 +306,65 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--worker-id")
     worker.add_argument("--work-root", default="/tmp/geniehive-batch-work")
     worker.add_argument("--lease-seconds", type=int, default=600)
+    worker.add_argument("--heartbeat-seconds", type=int, default=60)
     worker.add_argument("--reset-stale-seconds", type=int)
     worker.add_argument("--once", action="store_true")
     worker.set_defaults(func=cmd_worker)
+
+    serve_parser = sub.add_parser("serve")
+    add_common_db(serve_parser)
+    serve_parser.add_argument("--bind", default="127.0.0.1")
+    serve_parser.add_argument("--port", type=int, default=18765)
+    serve_parser.add_argument("--artifact-root", required=True)
+    serve_parser.add_argument("--token")
+    serve_parser.add_argument("--token-env")
+    serve_parser.add_argument("--quiet", action="store_true")
+    serve_parser.set_defaults(func=cmd_serve)
+
+    remote = sub.add_parser("remote-worker")
+    remote.add_argument("--coordinator-url", required=True)
+    remote.add_argument("--role", action="append", required=True)
+    remote.add_argument("--worker-id")
+    remote.add_argument("--work-root", default="/tmp/geniehive-batch-work")
+    remote.add_argument("--lease-seconds", type=int, default=600)
+    remote.add_argument("--heartbeat-seconds", type=int, default=60)
+    remote.add_argument("--reset-stale-seconds", type=int, default=1800)
+    remote.add_argument("--sleep-seconds", type=int, default=15)
+    remote.add_argument("--concurrency", type=int, default=1)
+    remote.add_argument("--token")
+    remote.add_argument("--token-env")
+    remote.add_argument("--once", action="store_true")
+    remote.set_defaults(func=cmd_remote_worker)
+
+    import_track2 = sub.add_parser("import-renunney-track2")
+    add_common_db(import_track2)
+    import_track2.add_argument("--source-db", required=True)
+    import_track2.add_argument("--track2-binary", required=True)
+    import_track2.add_argument("--limit", type=int, default=24)
+    import_track2.add_argument("--job-prefix", default="renunney-track2")
+    import_track2.add_argument("--execute", action="store_true")
+    import_track2.add_argument(
+        "--claim-source",
+        action="store_true",
+        help="Reserve imported source rows so the legacy queue runner will not claim them",
+    )
+    import_track2.add_argument("--source-claim-status", default=DEFAULT_SOURCE_CLAIM_STATUS)
+    import_track2.add_argument("--source-claim-owner", default=DEFAULT_SOURCE_CLAIM_OWNER)
+    import_track2.set_defaults(func=cmd_import_renunney_track2)
+
+    merge_track2 = sub.add_parser("merge-renunney-track2")
+    add_common_db(merge_track2)
+    merge_track2.add_argument("--target-db", required=True)
+    merge_track2.add_argument("--apply", action="store_true")
+    merge_track2.set_defaults(func=cmd_merge_renunney_track2)
+
+    release_track2 = sub.add_parser("release-renunney-track2-failures")
+    add_common_db(release_track2)
+    release_track2.add_argument("--target-db", required=True)
+    release_track2.add_argument("--apply", action="store_true")
+    release_track2.add_argument("--source-claim-status", default=DEFAULT_SOURCE_CLAIM_STATUS)
+    release_track2.add_argument("--source-claim-owner", default=DEFAULT_SOURCE_CLAIM_OWNER)
+    release_track2.set_defaults(func=cmd_release_renunney_track2_failures)
 
     return parser
 
