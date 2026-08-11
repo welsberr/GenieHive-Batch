@@ -7,8 +7,8 @@ replacement for GenieHive core and should not become an AI gateway.
 
 The motivating workload is a `renunney` sweep: many independent executable
 invocations, each producing a JSON artifact and a small amount of status
-metadata. The same pattern also fits OCR, batch translation, model benchmarks,
-dataset extraction, and other home-HPC workloads.
+metadata. OCR, batch translation, model benchmarks, and dataset extraction are
+possible future plugins, but are not bundled or enabled by this repository.
 
 ## Lifecycle
 
@@ -23,7 +23,9 @@ Jobs move through these states:
 
 Workers claim jobs by lease. A lease has an expiry time. If a worker dies, a
 future worker can reset stale leased/running jobs back to `pending` or fail
-them after the retry limit.
+them after the retry limit. The local worker accesses SQLite directly; a remote
+worker uses the coordinator's small HTTP API and never needs the coordinator's
+database file.
 
 ## Core Tables
 
@@ -62,22 +64,27 @@ records artifacts, and updates job status.
 
 ## GenieHive Integration
 
-Initial integration should be loose:
+Initial integration is deliberately loose:
 
 1. GenieHive nodes advertise roles and health.
 2. GenieHive Batch uses those roles to decide whether a node can run a job.
 3. Batch workers may register as a GenieHive node capability, but the batch
    queue remains in GenieHive Batch.
 
-Later integration can add a GenieHive control-plane API for discovering nodes,
-resource telemetry, and trust policy.
+There is currently no control-plane client, node discovery, or resource
+telemetry integration in this repository. Later integration can add a GenieHive
+API for those concerns; today roles and environment records are supplied by
+the operator. Likewise, the coordinator API is worker-facing only: job
+submission and environment registration currently require local SQLite access
+or out-of-band provisioning.
 
 ## Safety
 
 The first safe default is allowlisted job types only. Arbitrary shell commands
 should not be accepted by the control plane.
 
-Execution hardening should be added in layers:
+The current implementation does not enforce the following hardening layers;
+they are deployment responsibilities and future work:
 
 - unprivileged local user
 - per-job working directory
@@ -86,3 +93,8 @@ Execution hardening should be added in layers:
 - container or bubblewrap sandbox
 - signed executable or container image checks
 - pinned OCI image digests
+
+The bundled HTTP server defaults to loopback, but it has no TLS and only an
+optional shared-header token. Keep it on a private network or place it behind
+an authenticated TLS reverse proxy. SQLite is a single-coordinator store, not
+an HA or replicated database.

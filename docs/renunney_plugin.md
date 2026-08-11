@@ -53,8 +53,29 @@ The first validator checks:
 - output artifact exists after execution
 - output artifact is valid JSON
 
-Future validators should inspect expected numeric result fields, run counts,
-and extinction-count consistency.
+The validator currently checks only the fields above and JSON syntax. It does
+not yet verify expected numeric result fields, run counts, extinction-count
+consistency, or scientific correctness; those are future validation layers.
+
+## Legacy queue bridge
+
+`import-renunney-track2` imports pending `track2` rows from the compatible
+legacy SQLite schema (`run_batches` joined to `cells`). With `--claim-source`,
+the import transaction marks each source row as claimed by GenieHive Batch to
+avoid duplicate execution. `merge-renunney-track2 --apply` writes only
+validated single-point results back to `track2_batches`; failed claims can be
+returned to the legacy queue with
+`release-renunney-track2-failures --apply`. This bridge is schema-specific and
+is not safe to aim at an arbitrary SQLite database.
+
+## Execution boundary
+
+The plugin constructs the executable invocation; the host or OCI runtime is
+responsible for actually running it. `--execute` is opt-in, and without it the
+worker records a dry-run command artifact. OCI registration records the image,
+digest, architecture, and runner settings but does not pull, build, or verify
+the image. Pin digests and enforce runtime/user/resource policy at deployment
+time.
 
 ## OCI Example
 
@@ -69,4 +90,3 @@ geniehive-batch register-environment \
   --runner-config runtime=docker \
   --runner-config entrypoint=/usr/local/bin/track2_sweep_result
 ```
-
